@@ -6,7 +6,7 @@ Final Year Project-1, 4th year B.Tech, VIT Chennai, by **Jay Krishna**, **Pratya
 
 ![The planner with a finished plan of Vellore: main roads in white, local roads in orange, buildings in grey, services in colour, the Palar river and the eastern hills left unbuilt](docs/screenshots/app.png)
 
-<sub>Vellore, Tamil Nadu (12.9165, 79.1325, 3 km radius). The Palar river runs along the top, the fort's moat sits in the middle and the hills are on the right. The pink road is the one bridge the plan keeps across the river.</sub>
+<sub>Vellore, Tamil Nadu (12.9165, 79.1325, 3 km radius). The Palar river runs along the top, the fort's moat sits in the middle and the hills are on the right. Pink roads are bridges over water; one of them crosses the river.</sub>
 
 ## Contents
 
@@ -106,9 +106,7 @@ The **Real roads vs plan** tab scores the area's OpenStreetMap roads and the pla
 
 ![Verdict card, headline tiles and grouped score bars for real roads versus the plan](docs/screenshots/metrics-compare.png)
 
-**Area search** (Terrain tab, "Find best centre & radius") builds the whole plan at five radii and then at eight shifted centres, two runs each, and reports which area scores best:
-
-AREA_SEARCH_PLACEHOLDER
+**Area search** (Terrain tab, "Find best centre & radius") builds the whole plan at five radii, then at eight centres shifted around the best one, two runs each. It lists which area scores best, and the results appear in the dashboard's Area search tab.
 
 ## How it compares
 
