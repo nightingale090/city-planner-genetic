@@ -1018,7 +1018,7 @@ function updateRoadStats() {
               ` · smaller roads: ${net.chains.filter(c => !c.main).length} chains`
             : "") +
         (buildingsReady
-            ? `\nBuildings: ${shownBuildingCount}`
+            ? `\nBuildings: ${buildingsToggle.checked ? shownBuildingCount : "hidden (layer off)"}`
             : "") +
         (net.quality
             ? `\n${qualityLabel(net.quality)}` +

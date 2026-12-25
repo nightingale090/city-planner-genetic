@@ -32,6 +32,46 @@ let simplifyRun = null;
 // steps, which at 6 per frame was minutes of waiting on frames.
 const MAX_SPEED_FRAME_MS = 50;
 
+// Rolling back a drop at the end of an attempt ("Roll back a drop
+// at the end"). Late in a run, the roads that still have to go to
+// meet the budget can be ones the network needs, and Q falls off a
+// cliff (seen at a 40% budget: Q -0.03 -> -0.2 over the greedy
+// finish). Q already prices the road saved (lambda x cost), so a
+// fall in Q means those removals cost more structure than their
+// length was worth. The attempt is rolled back to its best Q among
+// the last ROLLBACK_TAIL of its removals, if that is at least
+// ROLLBACK_MIN_DROP above where it ended. Default runs (25%) end
+// within 0.007 of that best, so they are left alone.
+const ROLLBACK_TAIL = 0.4;
+const ROLLBACK_MIN_DROP = 0.02;
+
+
+// The point to roll an attempt's history back to, or null.
+// history[0] is the untouched network, history[i] the network
+// after i removals.
+function findEndDrop(history) {
+
+    const n = history.length - 1;
+
+    if (n < 2) {
+        return null;
+    }
+
+    let best = n;
+
+    for (let i = Math.ceil((1 - ROLLBACK_TAIL) * n); i <= n; i++) {
+        if (history[i].Q > history[best].Q) {
+            best = i;
+        }
+    }
+
+    const drop = history[best].Q - history[n].Q;
+
+    return drop >= ROLLBACK_MIN_DROP
+        ? { to: best, from: n, drop }
+        : null;
+}
+
 
 function stopSimplification() {
 
@@ -196,6 +236,7 @@ function runRoadSimplification() {
         // One point per removed road, for the metrics page; the
         // first point is the untouched network.
         st.history = [qualityHistoryPoint(st.current, null, "start")];
+        st.removedOrder = [];
         st.phase = "random";
 
         metricsFeed.beginAttempt(run.attempt, st.history);
@@ -209,7 +250,7 @@ function runRoadSimplification() {
     }
 
 
-    function scoreAttempt(graph) {
+    function scoreAttempt(graph, removed) {
 
         const score = graph.quality.current;
 
@@ -221,7 +262,7 @@ function runRoadSimplification() {
             // the structure counts, not who overshot the budget.
             budgetMet: score.cost <= 1 - reduction + 1e-9,
             alive: graph.edges.map(e => e.alive),
-            removed: run.runner.removed,
+            removed,
             edges: graph.aliveEdges,
             alpha: calculateAlpha(graph),
             beta: calculateBeta(graph),
@@ -253,6 +294,42 @@ function runRoadSimplification() {
             kept.filter(([a, b]) => !facilitySet.has(`${a},${b}`));
 
         renderRoadNetwork(base);
+    }
+
+
+    // The finished attempt, rolled back to before a drop at its end
+    // when there is one: the untouched network with only its first
+    // `to` removals replayed. (A quality state can only be created
+    // on the untouched network; replaying the same commits gives
+    // exactly the scores in the attempt's history.)
+    function finishedAttempt() {
+
+        const st = run.graph.quality;
+        const drop = rollbackToggle.checked ? findEndDrop(st.history) : null;
+
+        if (!drop) {
+            return scoreAttempt(run.graph, run.runner.removed);
+        }
+
+        const graph = makeRoadGraph(nodes, baseEdges);
+
+        createQualityState(graph, qualityCtx);
+
+        for (const e of st.removedOrder.slice(0, drop.to)) {
+            removeRoad(graph, e);
+        }
+
+        const result = scoreAttempt(graph, drop.to);
+
+        result.rollback = {
+            ...drop,
+            removedShare: 1 - result.cost,
+            endShare: 1 - calculateNetworkCost(run.graph),
+            endQ: st.current.Q,
+            endStructural: st.current.structural
+        };
+
+        return result;
     }
 
 
@@ -679,9 +756,22 @@ function runRoadSimplification() {
 
         if (run.runner.done) {
 
-            const result = scoreAttempt(run.graph);
+            const result = finishedAttempt();
 
             result.attempt = run.attempt;
+
+            const rb = result.rollback;
+
+            if (rb) {
+                logStep(
+                    `Attempt ${run.attempt}: Q fell ${rb.drop.toFixed(3)} over its ` +
+                    `last ${rb.from - rb.to} removals; rolled back to removal ` +
+                    `${rb.to} (${(100 * rb.endShare).toFixed(1)}% → ` +
+                    `${(100 * rb.removedShare).toFixed(1)}% of road length ` +
+                    `removed, structure ${rb.endStructural.toFixed(3)} → ` +
+                    `${result.structural.toFixed(3)}).`
+                );
+            }
 
             metricsFeed.endAttempt(run.attempt, {
                 structural: result.structural,
@@ -694,20 +784,29 @@ function runRoadSimplification() {
                 greedy: run.runner.greedyRemoved,
                 passes: run.runner.pass,
                 budgetMet: result.budgetMet,
+                rollback: rb ? { to: rb.to, from: rb.from, drop: rb.drop } : null,
                 alpha: result.alpha
             });
 
             // Keep it only if it beats the incumbent: meeting the
             // road budget first, then structural quality (the cost
             // term is left out, so a network is not preferred just
-            // for being a little shorter).
+            // for being a little shorter). A rolled-back attempt
+            // stopped short of the budget on purpose and kept more
+            // road, which structure alone would reward; Q prices
+            // that road, so once either one was rolled back the two
+            // are compared on Q.
             const champ = run.champion;
+
+            const finished = r => r.budgetMet || !!r.rollback;
 
             const better =
                 !champ ||
-                (result.budgetMet && !champ.budgetMet) ||
-                (result.budgetMet === champ.budgetMet &&
-                    result.structural > champ.structural);
+                (finished(result) && !finished(champ)) ||
+                (finished(result) === finished(champ) &&
+                    (result.rollback || champ.rollback
+                        ? result.quality > champ.quality
+                        : result.structural > champ.structural));
 
             if (better) {
 
@@ -719,16 +818,17 @@ function runRoadSimplification() {
                     `${qualityLabel(result.score)} — new best ` +
                     `(−${result.removed} roads, α ` +
                     `${result.alpha.toFixed(3)}` +
-                    `${result.budgetMet ? "" : ", budget NOT met"}).`
+                    `${finished(result) ? "" : ", budget NOT met"}).`
                 );
 
             } else {
 
                 logStep(
                     `Attempt ${run.attempt}: structure ` +
-                    `${result.structural.toFixed(4)} — kept ` +
+                    `${result.structural.toFixed(4)}, ` +
+                    `${qualityLabel(result.score)} — kept ` +
                     `attempt ${run.champion.attempt} instead` +
-                    `${result.budgetMet ? "" : " (budget not met)"}.`
+                    `${finished(result) ? "" : " (budget not met)"}.`
                 );
             }
 

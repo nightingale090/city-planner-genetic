@@ -19,6 +19,7 @@
 //   attempt   a new attempt began: { attempt, points }
 //   points    new points for an attempt: { attempt, from, points }
 //   attempt-end { attempt, summary }
+//   area-search the "Find best centre & radius" search so far: { search }
 //
 // The page can also ask for a comparison with the area's real roads
 // ("compare-request"); real-roads.js answers with compare-status
@@ -28,6 +29,7 @@
 const METRICS_CHANNEL_NAME = "ai-city-road-metrics";
 const METRICS_STORAGE_KEY = "aiCity.roadMetrics.lastRun";
 const METRICS_COMPARE_KEY = "aiCity.roadMetrics.lastCompare";
+const METRICS_AREA_KEY = "aiCity.roadMetrics.lastAreaSearch";
 
 const metricsFeed = (() => {
 
@@ -40,6 +42,9 @@ const metricsFeed = (() => {
     }
 
     let run = null;
+
+    // Last "Find best centre & radius" search (area-search.js).
+    let area = null;
 
     const post = message => {
         if (channel) {
@@ -69,6 +74,9 @@ const metricsFeed = (() => {
                 run.attempts.forEach(a => { a.sent = a.points.length; });
                 post({ type: "run", run: forPage() });
             }
+            if (event.data && event.data.type === "hello" && area) {
+                post({ type: "area-search", search: area });
+            }
             if (event.data && event.data.type === "compare-request") {
                 compareWithRealRoads();
             }
@@ -78,6 +86,23 @@ const metricsFeed = (() => {
     return {
 
         send: post,
+
+        // The area search so far (sent after every candidate); kept
+        // in localStorage once it ends, like a finished run.
+        areaSearch(search) {
+
+            area = search;
+
+            post({ type: "area-search", search });
+
+            if (search.status !== "running") {
+                try {
+                    localStorage.setItem(METRICS_AREA_KEY, JSON.stringify(search));
+                } catch (err) {
+                    // Storage full or blocked: the live page still has it.
+                }
+            }
+        },
 
         startRun(info) {
             run = { ...info, status: "running", attempts: [] };

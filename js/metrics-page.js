@@ -6,6 +6,8 @@
 const CHANNEL_NAME = "ai-city-road-metrics";
 const STORAGE_KEY = "aiCity.roadMetrics.lastRun";
 const COMPARE_KEY = "aiCity.roadMetrics.lastCompare";
+const AREA_KEY = "aiCity.roadMetrics.lastAreaSearch";
+const COST_KEY = "aiCity.roadMetrics.costBase";
 
 // Real roads vs plan: categorical slots 1 and 2 (validated pair).
 const COMPARE_SERIES = [
@@ -29,8 +31,9 @@ const state = {
     follow: true,       // follow the live attempt / the winner
     step: null,         // inspected removal index; null = latest
     xMode: "removed",
-    view: location.hash === "#compare" ? "compare" : "run",
+    view: { "#compare": "compare", "#area": "area" }[location.hash] || "run",
     compare: null,      // last real-roads comparison
+    area: null,         // last "Find best centre & radius" search
     mapMode: "overlay", // or "split" (side by side)
     mapShow: { real: true, plan: true },
     compareStatus: "",
@@ -58,6 +61,15 @@ try {
     }
 } catch (err) {
     // No saved comparison.
+}
+
+try {
+    const saved = localStorage.getItem(AREA_KEY);
+    if (saved) {
+        state.area = JSON.parse(saved);
+    }
+} catch (err) {
+    // No saved area search.
 }
 
 let channel = null;
@@ -91,6 +103,12 @@ function handleMessage(msg) {
 
     if (msg.type.startsWith("compare-")) {
         handleCompareMessage(msg);
+        scheduleRender();
+        return;
+    }
+
+    if (msg.type === "area-search") {
+        state.area = msg.search;
         scheduleRender();
         return;
     }
@@ -405,6 +423,22 @@ function lineChart(el, o) {
             .attr("y2", height - m.bottom);
     }
 
+    // A labelled dashed line, e.g. where an attempt was rolled back.
+    if (o.flag) {
+        svg.append("line")
+            .attr("class", "flag")
+            .attr("x1", x(o.flag.x))
+            .attr("x2", x(o.flag.x))
+            .attr("y1", m.top)
+            .attr("y2", height - m.bottom);
+        svg.append("text")
+            .attr("class", "flag-label")
+            .attr("x", x(o.flag.x) - 4)
+            .attr("y", m.top + 10)
+            .attr("text-anchor", "end")
+            .text(o.flag.label);
+    }
+
     const line = d3.line()
         .defined(d => d.y != null)
         .x(d => x(d.x))
@@ -568,11 +602,50 @@ function selectedAttempt() {
     return run.attempts[run.attempts.length - 1];
 }
 
+// Where an attempt ended up: its last removal, or the point it was
+// rolled back to after a drop at the end (roads-animated.js).
+function rollbackOf(attempt) {
+    return (attempt.summary && attempt.summary.rollback) || null;
+}
+
+function endIndex(attempt) {
+    const rb = rollbackOf(attempt);
+    return rb ? Math.min(rb.to, attempt.points.length - 1) : attempt.points.length - 1;
+}
+
+function endPoint(attempt) {
+    return attempt.points[endIndex(attempt)];
+}
+
 function inspectedIndex(attempt) {
 
     const last = attempt.points.length - 1;
 
-    return state.step == null ? last : Math.min(state.step, last);
+    return state.step == null ? endIndex(attempt) : Math.min(state.step, last);
+}
+
+// A rolled-back attempt's line in two parts: what was kept, and the
+// removals that were undone (faded).
+function splitAtEnd(attempt, series, valueOf) {
+
+    const end = endIndex(attempt);
+    const pts = attempt.points;
+    const kept = { ...series, values: pts.slice(0, end + 1).map(valueOf) };
+
+    if (end >= pts.length - 1) {
+        return [kept];
+    }
+
+    return [
+        { ...series, endLabel: null, opacity: 0.3, width: 1.5,
+          values: pts.slice(end).map((p, k) => valueOf(p, end + k)) },
+        kept
+    ];
+}
+
+function rollbackFlag(attempt, xs) {
+    const rb = rollbackOf(attempt);
+    return rb ? { x: xs[endIndex(attempt)], label: "rolled back" } : null;
 }
 
 function render() {
@@ -585,6 +658,7 @@ function render() {
 
     document.getElementById("runView").hidden = state.view !== "run";
     document.getElementById("compareView").hidden = state.view !== "compare";
+    document.getElementById("areaView").hidden = state.view !== "area";
 
     document.getElementById("emptyState").hidden = !!run;
     document.getElementById("content").hidden = !run;
@@ -593,6 +667,11 @@ function render() {
 
     if (state.view === "compare") {
         renderCompare();
+        return;
+    }
+
+    if (state.view === "area") {
+        renderArea();
         return;
     }
 
@@ -661,7 +740,7 @@ function renderTiles(attempt) {
 
     const latest =
         run.afterStraightening ||
-        (attempt && attempt.points[attempt.points.length - 1]) ||
+        (attempt && endPoint(attempt)) ||
         run.start;
 
     const caption =
@@ -685,14 +764,72 @@ function renderTiles(attempt) {
         el.appendChild(tile(t.label, fmt3(value), delta, `vs start · ${caption}`));
     }
 
-    const kept = latest.cost;
+    el.appendChild(costTile(latest.cost, run.budget));
+}
 
-    el.appendChild(tile(
-        "Road length kept",
-        fmtPct(kept),
+// Road length kept, as money: the full starting network is assumed to
+// cost the amount set under the tiles, and cost to scale with length.
+function costSetting() {
+
+    const amount = Number(document.getElementById("costBaseInput").value);
+
+    return {
+        amount: Number.isFinite(amount) && amount > 0 ? amount : 100,
+        currency: document.getElementById("costCurrencySelect").value
+    };
+}
+
+function money(currency, millions) {
+    return `${currency}${d3.format(",.1f")(millions)} million`;
+}
+
+function costTile(kept, budget) {
+
+    const { amount, currency } = costSetting();
+
+    const div = tile(
+        "Road cost (length kept)",
+        money(currency, kept * amount),
         null,
-        `budget: keep ${fmtPct(1 - run.budget)}`
-    ));
+        `${fmtPct(kept)} of the starting network's ${money(currency, amount)} · ` +
+        `budget: keep ${fmtPct(1 - budget)}`
+    );
+
+    const saved = document.createElement("div");
+    saved.className = "saved";
+    saved.textContent =
+        `Saved ${money(currency, (1 - kept) * amount)} (${fmtPct(1 - kept)})`;
+
+    div.insertBefore(saved, div.lastChild);
+
+    return div;
+}
+
+{
+    const input = document.getElementById("costBaseInput");
+    const select = document.getElementById("costCurrencySelect");
+
+    try {
+        const saved = JSON.parse(localStorage.getItem(COST_KEY) || "null");
+        if (saved) {
+            input.value = saved.amount;
+            select.value = saved.currency;
+        }
+    } catch (err) {
+        // Defaults stay.
+    }
+
+    const changed = () => {
+        try {
+            localStorage.setItem(COST_KEY, JSON.stringify(costSetting()));
+        } catch (err) {
+            // Not remembered; the page still uses it.
+        }
+        render();
+    };
+
+    input.addEventListener("input", changed);
+    select.addEventListener("change", changed);
 }
 
 function tile(label, value, delta, caption) {
@@ -791,8 +928,9 @@ stepSlider.addEventListener("input", () => {
 
     const v = Number(stepSlider.value);
 
-    // Dragged to the end = follow the latest removal again.
-    state.step = v >= attempt.points.length - 1 ? null : v;
+    // Dragged to the end (or the rollback point) = follow the
+    // attempt's end again.
+    state.step = v === endIndex(attempt) ? null : v;
 
     render();
 });
@@ -806,7 +944,8 @@ function renderStepControl(attempt) {
     stepSlider.value = i;
 
     document.getElementById("stepLabel").textContent =
-        `${i} of ${attempt.points.length - 1} · ${fmtPct(1 - p.cost)} removed`;
+        `${i} of ${attempt.points.length - 1} · ${fmtPct(1 - p.cost)} removed` +
+        (rollbackOf(attempt) && i === endIndex(attempt) ? " · rolled back here" : "");
 }
 
 function setStepFromX(attempt, xv) {
@@ -815,7 +954,7 @@ function setStepFromX(attempt, xv) {
 
     const i = nearestIndex(xs, xv);
 
-    state.step = i >= attempt.points.length - 1 ? null : i;
+    state.step = i === endIndex(attempt) ? null : i;
 
     render();
 }
@@ -836,13 +975,13 @@ function renderGroupChart(attempt) {
         yDomain: [0, 1],
         yFormat: d3.format(".1f"),
         markerX: xs[i],
+        flag: rollbackFlag(attempt, xs),
         endLabels: true,
-        series: GROUP_SERIES.map(s => ({
+        series: GROUP_SERIES.flatMap(s => splitAtEnd(attempt, {
             label: s.label,
             color: s.color,
-            endLabel: `${s.label.split(" ")[0]} ${fmt2(pts[pts.length - 1][s.key])}`,
-            values: pts.map((p, k) => ({ x: xs[k], y: p[s.key] }))
-        })),
+            endLabel: `${s.label.split(" ")[0]} ${fmt2(endPoint(attempt)[s.key])}`
+        }, (p, k) => ({ x: xs[k], y: p[s.key] }))),
         hover: xv => {
             const k = nearestIndex(xs, xv);
             const p = pts[k];
@@ -909,10 +1048,9 @@ function renderMultiples(attempt) {
             yFormat: d3.format(".1f"),
             leftMargin: 30,
             markerX: xs[i],
-            series: [{
-                color: "var(--series-1)",
-                values: pts.map((q, k) => ({ x: xs[k], y: scoreValue(q, def.key) }))
-            }],
+            flag: rollbackFlag(attempt, xs),
+            series: splitAtEnd(attempt, { color: "var(--series-1)" },
+                (q, k) => ({ x: xs[k], y: scoreValue(q, def.key) })),
             hover: xv => {
                 const k = nearestIndex(xs, xv);
                 const q = pts[k];
@@ -1016,9 +1154,10 @@ function renderAttempts(current) {
             width: a.attempt === selectedN ? 2 : 1.5,
             opacity: a.attempt === selectedN ? 1 : 0.6,
             endLabel: a.attempt === selectedN || a.attempt === run.champion
-                ? `${a.attempt === run.champion ? "★ " : ""}#${a.attempt} ${fmt3(a.points[a.points.length - 1].structural)}`
+                ? `${a.attempt === run.champion ? "★ " : ""}#${a.attempt} ${fmt3(endPoint(a).structural)}`
                 : null,
-            values: a.points.map(p => ({ x: (1 - p.cost) * 100, y: p.structural }))
+            // Rolled back: the undone removals are not drawn here.
+            values: a.points.slice(0, endIndex(a) + 1).map(p => ({ x: (1 - p.cost) * 100, y: p.structural }))
         }));
 
     lineChart(document.getElementById("attemptChart"), {
@@ -1032,8 +1171,9 @@ function renderAttempts(current) {
             x: xv,
             title: `${d3.format(".1f")(xv)}% of road length removed`,
             rows: run.attempts.map(a => {
-                const xs = a.points.map(p => (1 - p.cost) * 100);
-                const p = a.points[nearestIndex(xs, xv)];
+                const kept = a.points.slice(0, endIndex(a) + 1);
+                const xs = kept.map(p => (1 - p.cost) * 100);
+                const p = kept[nearestIndex(xs, xv)];
                 return {
                     color: a.attempt === selectedN ? "var(--series-1)" : "var(--text-muted)",
                     value: fmt3(p.structural),
@@ -1061,7 +1201,7 @@ function renderAttempts(current) {
 
     for (const a of run.attempts) {
 
-        const last = a.points[a.points.length - 1];
+        const last = endPoint(a);
         const s = a.summary;
         const row = body.insertRow();
 
@@ -1084,7 +1224,7 @@ function renderAttempts(current) {
             s ? s.removed : a.points.length - 1,
             s ? s.greedy : "–",
             s ? s.passes : "–",
-            s ? (s.budgetMet ? "yes" : "no") : "–"
+            s ? (s.rollback ? `rolled back (${s.rollback.from - s.rollback.to} undone)` : s.budgetMet ? "yes" : "no") : "–"
         ];
 
         cells.forEach((c, k) => {
@@ -1109,14 +1249,16 @@ function renderMetricTable(attempt) {
     if (attempt) {
 
         const i = inspectedIndex(attempt);
+        const end = endIndex(attempt);
 
-        if (i < attempt.points.length - 1) {
+        if (i !== end) {
             cols.push({ label: `Attempt ${attempt.attempt}, removal ${i}`, point: attempt.points[i] });
         }
 
         cols.push({
-            label: `Attempt ${attempt.attempt}, ${attempt.summary ? "end" : "latest"}`,
-            point: attempt.points[attempt.points.length - 1]
+            label: `Attempt ${attempt.attempt}, ` +
+                (rollbackOf(attempt) ? `rolled back to ${end}` : attempt.summary ? "end" : "latest"),
+            point: endPoint(attempt)
         });
     }
 
@@ -1276,7 +1418,7 @@ for (const tab of document.querySelectorAll(".tabs button")) {
 
         history.replaceState(
             null, "",
-            state.view === "compare" ? "#compare" : location.pathname + location.search
+            state.view === "run" ? location.pathname + location.search : `#${state.view}`
         );
 
         render();
@@ -1366,6 +1508,7 @@ function renderCompare() {
         `weights NC ${pct(c.weights.nc)} RS ${pct(c.weights.rs)} BB ${pct(c.weights.bb)} · ` +
         `λ ${c.costWeight}`;
 
+    renderCompareVerdict(c);
     renderCompareTiles(c);
     legend(document.getElementById("compareLegend"), COMPARE_SERIES);
     renderCompareChart(c);
@@ -1376,6 +1519,72 @@ function renderCompare() {
 
 function kmLabel(c, px) {
     return `${d3.format(".1f")(px * c.area.metresPerPixel / 1000)} km`;
+}
+
+// Which network wins, in words, from the same numbers as the tiles:
+// Q first (the planner's objective), then Structure, then how many
+// of the individual metrics each one leads.
+function renderCompareVerdict(c) {
+
+    const el = document.getElementById("compareVerdict");
+
+    el.textContent = "";
+
+    // Differences below the 3-decimal display count as a tie.
+    const side = (plan, real) =>
+        plan - real >= 0.0005 ? "plan" : real - plan >= 0.0005 ? "real" : null;
+
+    const real = c.real.point;
+    const plan = c.plan.point;
+    const q = side(plan.Q, real.Q);
+    const s = side(plan.structural, real.structural);
+    const lead = q || s;
+
+    let title = "Your plan and the real roads score the same";
+
+    if (q && s && q !== s) {
+        title = q === "plan"
+            ? "Your plan scores higher on Q, the real roads on structure"
+            : "The real roads score higher on Q, your plan on structure";
+    } else if (lead === "plan") {
+        title = "Your plan scores higher than the real roads";
+    } else if (lead === "real") {
+        title = "The real roads score higher than your plan";
+    }
+
+    const won = { plan: [], real: [] };
+
+    for (const def of c.metrics) {
+        const w = side(compareScore("plan", def.key), compareScore("real", def.key));
+        if (w) {
+            won[w].push(def.label.replace(/^[A-Z]{2}\d+\s+/, "").replace(/^\w/, ch => ch.toLowerCase()));
+        }
+    }
+
+    const ties = c.metrics.length - won.plan.length - won.real.length;
+    const list = items => new Intl.ListFormat("en", { type: "conjunction" }).format(items);
+    const other = lead === "real" ? "plan" : "real";
+    const leadsOn = { plan: "Your plan leads on", real: "The real roads lead on" };
+
+    const lengthChange = c.plan.stats.length / c.real.stats.length - 1;
+
+    const h = document.createElement("h2");
+    h.textContent = title;
+
+    const scores = document.createElement("p");
+    scores.textContent =
+        `Q ${fmt3(plan.Q)} vs ${fmt3(real.Q)} and structure ${fmt3(plan.structural)} vs ` +
+        `${fmt3(real.structural)} (plan vs real), with ` +
+        `${d3.format(".0%")(Math.abs(lengthChange))} ${lengthChange < 0 ? "less" : "more"} road.`;
+
+    const metrics = document.createElement("p");
+    metrics.textContent =
+        `Of ${c.metrics.length} metrics, your plan leads on ${won.plan.length} and the real roads on ` +
+        `${won.real.length}${ties ? ` (${ties} tied)` : ""}.` +
+        (won[other].length ? ` ${leadsOn[other]} ${list(won[other])}.` : "");
+
+    el.style.setProperty("--key", lead ? COMPARE_SERIES.find(x => x.key === lead).color : "var(--border)");
+    el.append(h, scores, metrics);
 }
 
 function renderCompareTiles(c) {
@@ -1908,3 +2117,302 @@ function renderCompareNotes(c) {
 }
 
 render();
+
+
+// ------------------------------------------------------------
+// Area search
+// ------------------------------------------------------------
+//
+// The planner's "Find best centre & radius" (area-search.js) sends
+// its candidates after each one; the last search is kept in
+// localStorage.
+
+function areaWhere(c) {
+    return `${c.label}, ${Math.round(c.radius)} m`;
+}
+
+function areaLatLon(c) {
+    return `${c.lat.toFixed(4)}, ${c.lon.toFixed(4)}`;
+}
+
+function renderArea() {
+
+    const a = state.area;
+
+    document.getElementById("areaEmpty").hidden = !!a;
+    document.getElementById("areaContent").hidden = !a;
+
+    if (!a) {
+        return;
+    }
+
+    const s = a.settings;
+    const statusText = {
+        running: `running, ${a.candidates.length} of ${s.planned} candidates so far`,
+        done: "finished",
+        stopped: "stopped",
+        failed: "failed"
+    }[a.status] || a.status;
+
+    document.getElementById("areaInfo").textContent =
+        `Search around ${a.origin.lat.toFixed(4)}, ${a.origin.lon.toFixed(4)} ±` +
+        `${Math.round(a.origin.radius)} m · ${statusText} · started ` +
+        `${new Date(a.startedAt).toLocaleString()} · grid ${s.grid} · budget ` +
+        `${Math.round(s.budget * 100)}% · ${s.runs} runs per candidate · ` +
+        `${a.outline === "yours" ? "your" : "a default"} city outline`;
+
+    renderAreaVerdict(a);
+    renderAreaChart(a);
+    renderAreaTable(a);
+}
+
+function renderAreaVerdict(a) {
+
+    const el = document.getElementById("areaVerdict");
+
+    el.textContent = "";
+
+    const best = a.best != null ? a.candidates[a.best] : null;
+    const h = document.createElement("h2");
+    const lines = [];
+
+    if (!best) {
+        h.textContent = a.status === "running"
+            ? "No candidate finished yet"
+            : "No candidate was mostly buildable";
+        el.style.setProperty("--key", "var(--border)");
+        el.append(h);
+        return;
+    }
+
+    h.textContent = `Best: ${areaLatLon(best)}, radius ${Math.round(best.radius)} m`;
+
+    lines.push(
+        `${best.label === "centre" ? "Your centre" : `Centre moved ${best.label}`} · mean Q ` +
+        `${fmt3(best.Q)} ±${fmt3(best.spread)} over ${best.runs.length} runs ` +
+        `(structure ${fmt3(best.structural)}, BB ${fmt2(best.bb)}).`
+    );
+
+    const start = a.candidates.find(c =>
+        c.label === "centre" && Math.round(c.radius) === Math.round(a.origin.radius) && c.Q != null);
+
+    if (start && start !== best) {
+        lines.push(
+            `Your starting area (${Math.round(start.radius)} m): Q ${fmt3(start.Q)} ` +
+            `±${fmt3(start.spread)}, so the best is ${fmtSigned(best.Q - start.Q)} higher.`
+        );
+    } else if (start === best) {
+        lines.push("That is the area you started with.");
+    }
+
+    // Is the runner-up within the noise?
+    const others = a.candidates
+        .filter(c => c !== best && c.eligible && c.Q != null)
+        .sort((x, y) => y.Q - x.Q);
+
+    if (others.length) {
+
+        const next = others[0];
+        const gap = best.Q - next.Q;
+
+        lines.push(
+            gap <= best.spread + next.spread
+                ? `The runner-up (${areaWhere(next)}, Q ${fmt3(next.Q)}) is within the ` +
+                  `run-to-run spread, so treat the two as tied.`
+                : `The runner-up (${areaWhere(next)}, Q ${fmt3(next.Q)}) is ${fmt3(gap)} lower, ` +
+                  `more than the run-to-run spread.`
+        );
+    }
+
+    el.style.setProperty("--key", "var(--series-1)");
+    el.append(h);
+
+    for (const text of lines) {
+        const p = document.createElement("p");
+        p.textContent = text;
+        el.append(p);
+    }
+}
+
+// One row per candidate, best first: a dot per run, a bar at the
+// mean, a thin line over the runs' range.
+function renderAreaChart(a) {
+
+    const el = document.getElementById("areaChart");
+
+    el.textContent = "";
+
+    const rows = a.candidates
+        .filter(c => c.Q != null)
+        .sort((x, y) => (y.eligible - x.eligible) || (y.Q - x.Q));
+
+    if (!rows.length) {
+        return;
+    }
+
+    const width = Math.max(300, el.clientWidth);
+    const narrow = width < 520;
+    const rowH = 26;
+    const m = { top: 22, right: 20, bottom: 8, left: narrow ? 120 : 170 };
+    const height = m.top + rows.length * rowH + m.bottom;
+
+    const allQ = rows.flatMap(c => c.runs.map(r => r.Q));
+    const [lo, hi] = d3.extent(allQ);
+    const pad = (hi - lo) * 0.08 || 0.01;
+
+    const x = d3.scaleLinear()
+        .domain([lo - pad, hi + pad])
+        .nice(5)
+        .range([m.left, width - m.right]);
+
+    const svg = d3.select(el)
+        .append("svg")
+        .attr("width", width)
+        .attr("height", height)
+        .attr("role", "img")
+        .attr("aria-label", "Mean Q of every candidate area, with each run");
+
+    svg.append("g")
+        .attr("class", "grid")
+        .selectAll("line")
+        .data(x.ticks(5))
+        .join("line")
+        .attr("x1", d => x(d))
+        .attr("x2", d => x(d))
+        .attr("y1", m.top - 4)
+        .attr("y2", height - m.bottom);
+
+    svg.append("g")
+        .attr("class", "axis")
+        .selectAll("text")
+        .data(x.ticks(5))
+        .join("text")
+        .attr("x", d => x(d))
+        .attr("y", m.top - 8)
+        .attr("text-anchor", "middle")
+        .text(d => d3.format("~g")(d));
+
+    if (x.domain()[0] < 0 && x.domain()[1] > 0) {
+        svg.append("line")
+            .attr("class", "baseline")
+            .attr("x1", x(0))
+            .attr("x2", x(0))
+            .attr("y1", m.top - 4)
+            .attr("y2", height - m.bottom);
+    }
+
+    const best = a.best != null ? a.candidates[a.best] : null;
+
+    rows.forEach((c, i) => {
+
+        const y = m.top + i * rowH + rowH / 2;
+        const color = c.eligible ? "var(--series-1)" : "var(--text-muted)";
+        const g = svg.append("g");
+        const qs = c.runs.map(r => r.Q);
+
+        g.append("text")
+            .attr("class", "axis-label")
+            .attr("x", m.left - 8)
+            .attr("y", y)
+            .attr("dy", "0.35em")
+            .attr("text-anchor", "end")
+            .style("fill", c === best ? "var(--text-primary)" : "var(--text-secondary)")
+            .style("font-weight", c === best ? 600 : null)
+            .text(`${c === best ? "★ " : ""}${areaWhere(c)}`);
+
+        g.append("line")
+            .attr("x1", x(d3.min(qs)))
+            .attr("x2", x(d3.max(qs)))
+            .attr("y1", y)
+            .attr("y2", y)
+            .style("stroke", color)
+            .style("stroke-width", 1)
+            .style("opacity", 0.6);
+
+        g.selectAll("circle")
+            .data(qs)
+            .join("circle")
+            .attr("cx", d => x(d))
+            .attr("cy", y)
+            .attr("r", 4)
+            .style("fill", color)
+            .style("opacity", 0.55);
+
+        g.append("rect")
+            .attr("x", x(c.Q) - 1.5)
+            .attr("y", y - 8)
+            .attr("width", 3)
+            .attr("height", 16)
+            .attr("rx", 1.5)
+            .style("fill", color);
+
+        // Hover target: the whole row.
+        g.append("rect")
+            .attr("x", 0)
+            .attr("y", y - rowH / 2)
+            .attr("width", width)
+            .attr("height", rowH)
+            .style("fill", "transparent")
+            .on("pointermove", event => showTooltip(event, `${areaWhere(c)} · ${areaLatLon(c)}`, [
+                { color, value: `${fmt3(c.Q)} ±${fmt3(c.spread)}`, label: "Q, mean of runs" },
+                { value: fmt3(c.structural), label: "structure" },
+                { value: `${fmt2(c.nc)} / ${fmt2(c.rs)} / ${fmt2(c.bb)}`, label: "NC / RS / BB" },
+                { value: fmtPct(c.buildable), label: c.eligible ? "of the city buildable" : "buildable, too little: not chosen" },
+                { value: String(c.runs.length), label: "runs" }
+            ]))
+            .on("pointerleave", hideTooltip);
+    });
+}
+
+function renderAreaTable(a) {
+
+    const table = document.getElementById("areaTable");
+
+    table.textContent = "";
+
+    const head = table.createTHead().insertRow();
+
+    for (const h of ["Where", "Centre", "Radius", "Q", "Structure", "NC", "RS", "BB", "Buildable", "Runs", "Note"]) {
+        const th = document.createElement("th");
+        th.textContent = h;
+        head.appendChild(th);
+    }
+
+    const body = table.createTBody();
+    const best = a.best != null ? a.candidates[a.best] : null;
+
+    const sorted = a.candidates
+        .slice()
+        .sort((x, y) => ((y.Q != null && y.eligible) - (x.Q != null && x.eligible)) ||
+            ((y.Q ?? -Infinity) - (x.Q ?? -Infinity)));
+
+    for (const c of sorted) {
+
+        const row = body.insertRow();
+        const done = c.Q != null;
+
+        row.className = (c === best ? "best" : "") + (done && !c.eligible ? " muted" : "");
+
+        const cells = [
+            `${c === best ? "★ " : ""}${c.label}`,
+            areaLatLon(c),
+            `${Math.round(c.radius)} m`,
+            done ? `${fmt3(c.Q)} ±${fmt3(c.spread)}` : "–",
+            done ? fmt3(c.structural) : "–",
+            done ? fmt2(c.nc) : "–",
+            done ? fmt2(c.rs) : "–",
+            done ? fmt2(c.bb) : "–",
+            done ? fmtPct(c.buildable) : "–",
+            String(c.runs.length),
+            c.error ? `failed: ${c.error}` : done && !c.eligible ? "mostly unbuildable" : c === best ? "best" : ""
+        ];
+
+        cells.forEach((text, k) => {
+            const td = row.insertCell();
+            td.textContent = text;
+            if (k === 0 || k === cells.length - 1) {
+                td.className = "text";
+            }
+        });
+    }
+}

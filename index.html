@@ -133,6 +133,22 @@
             <div id="scaleNote">Loading terrain...</div>
 
             <div class="control-section">
+                <button id="areaSearchBtn" class="ghost">Find best centre &amp; radius</button>
+
+                <div class="hint">
+                    Builds the plan for the location above at 5 radii
+                    (×0.6–1.5), then at 8 centres around it at the best
+                    radius, 2 runs each with the current settings and
+                    your city outline (or a default one), and keeps the
+                    highest mean Q. Mostly unbuildable areas are not
+                    chosen. Takes several minutes; press again to stop.
+                    Click a row to load that area.
+                </div>
+
+                <div id="areaSearchResults" class="area-results"></div>
+            </div>
+
+            <div class="control-section">
                 <div class="field-row">
                     <label class="field">
                         <span>Max slope (°)</span>
@@ -400,6 +416,18 @@
                     stops when the budget is met, or when no road
                     left can go without cutting the network, a
                     facility or a block's access.
+                </div>
+
+                <label class="checkbox-row">
+                    <input id="rollbackToggle" type="checkbox" checked>
+                    Roll back a drop at the end
+                </label>
+
+                <div class="hint indent">
+                    If Q falls near the end of an attempt (the last
+                    roads to meet the budget cost more structure than
+                    their length is worth), undo those removals and
+                    keep the network from before the drop.
                 </div>
             </div>
 
@@ -739,6 +767,7 @@
 <script src="js/controls-layers.js"></script>
 <script src="js/controls-facilities.js"></script>
 <script src="js/ui-panels.js"></script>
+<script src="js/area-search.js"></script>
 <script src="js/main.js"></script>
 
 </body>

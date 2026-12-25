@@ -154,6 +154,54 @@ header h1 {
     font-size: 12px;
 }
 
+.verdict {
+    border-left: 3px solid var(--key, var(--border));
+}
+
+.cost-controls input {
+    width: 72px;
+    margin: 0 4px;
+    padding: 3px 6px;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    background: var(--surface-1);
+    color: var(--text-primary);
+    font: inherit;
+}
+
+.cost-controls select {
+    margin-left: 4px;
+    padding: 3px 4px;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    background: var(--surface-1);
+    color: var(--text-primary);
+    font: inherit;
+}
+
+.tile .saved {
+    margin-top: 2px;
+    font-size: 12px;
+    color: var(--good);
+}
+
+tr.muted td {
+    color: var(--text-muted);
+}
+
+tr.best td {
+    font-weight: 600;
+}
+
+.verdict h2 {
+    font-size: 17px;
+}
+
+.verdict p {
+    margin: 6px 0 0;
+    color: var(--text-secondary);
+}
+
 .controls {
     display: flex;
     flex-wrap: wrap;
@@ -293,6 +341,17 @@ header h1 {
 .marker {
     stroke: var(--text-muted);
     stroke-width: 1;
+}
+
+.flag {
+    stroke: var(--text-secondary);
+    stroke-width: 1;
+    stroke-dasharray: 3 3;
+}
+
+.flag-label {
+    fill: var(--text-secondary);
+    font: 11px system-ui, -apple-system, "Segoe UI", sans-serif;
 }
 
 .crosshair {
@@ -625,6 +684,7 @@ td .diff.down {
         <nav class="tabs" role="tablist" aria-label="Views">
             <button id="tabRun" role="tab" data-view="run" aria-selected="true">Simplification run</button>
             <button id="tabCompare" role="tab" data-view="compare" aria-selected="false">Real roads vs plan</button>
+            <button id="tabArea" role="tab" data-view="area" aria-selected="false">Area search</button>
         </nav>
     </header>
 
@@ -640,6 +700,20 @@ td .diff.down {
     <div id="content" hidden>
 
         <section class="tiles" id="tiles" aria-label="Headline scores"></section>
+
+        <div class="controls cost-controls">
+            <label>Cost of the full starting network
+                <input id="costBaseInput" type="number" min="0" step="1" value="100">
+                million
+                <select id="costCurrencySelect">
+                    <option value="₹">₹</option>
+                    <option value="$">$</option>
+                    <option value="€">€</option>
+                    <option value="£">£</option>
+                </select>
+            </label>
+            <span class="status-line">An assumed figure: cost is taken to scale with road length.</span>
+        </div>
 
         <section class="card">
             <h2>Quality over one attempt</h2>
@@ -684,7 +758,10 @@ td .diff.down {
         <section class="card">
             <h2>Attempts compared</h2>
             <p class="note">Every attempt starts from the same network. The winner meets the road
-            budget and has the highest structure score. Click a row to inspect that attempt.</p>
+            budget and has the highest structure score. An attempt whose Q fell near its end is
+            rolled back to before the drop (undone removals are faded in the charts above); once
+            one is, attempts are compared on Q, which prices the road they kept. Click a row to
+            inspect that attempt.</p>
             <div class="legend" id="attemptLegend"></div>
             <div class="chart" id="attemptChart"></div>
             <div class="table-wrap">
@@ -732,6 +809,8 @@ td .diff.down {
 
             <p id="compareInfo" class="sub"></p>
 
+            <section class="card verdict" id="compareVerdict" aria-live="polite"></section>
+
             <section class="tiles" id="compareTiles" aria-label="Real roads vs plan"></section>
 
             <section class="card">
@@ -763,6 +842,46 @@ td .diff.down {
             <section class="card">
                 <h2>How this was measured</h2>
                 <ul class="notes" id="compareNotes"></ul>
+            </section>
+        </div>
+    </div>
+
+    <div id="areaView" hidden>
+
+        <section class="card">
+            <h2>Best centre and radius</h2>
+            <p class="note">From <strong>Find best centre &amp; radius</strong> on the planner's Terrain
+            tab. Each candidate area is built with the same settings and city outline and scored by
+            the plan's final Q (after straightening), averaged over its runs. Runs are random, so
+            each score has a spread. Areas with less than half of the city on buildable land are
+            listed but not chosen.</p>
+        </section>
+
+        <div id="areaEmpty" class="empty">
+            No area search yet. In the planner, set a location and radius on the Terrain tab and
+            press <strong>Find best centre &amp; radius</strong>; this view fills in as it goes and
+            keeps the last search.
+        </div>
+
+        <div id="areaContent" hidden>
+
+            <p id="areaInfo" class="sub"></p>
+
+            <section class="card verdict" id="areaVerdict" aria-live="polite"></section>
+
+            <section class="card">
+                <h2>Q of every candidate</h2>
+                <p class="note">Dots are single runs, the bar marks their mean. Grey rows are mostly
+                unbuildable and were not chosen. Hover a row for its scores.</p>
+                <div class="chart" id="areaChart"></div>
+            </section>
+
+            <section class="card">
+                <h2>Candidates</h2>
+                <p class="note">Means over each candidate's runs; ± is half the range of its runs.</p>
+                <div class="table-wrap">
+                    <table id="areaTable"></table>
+                </div>
             </section>
         </div>
     </div>

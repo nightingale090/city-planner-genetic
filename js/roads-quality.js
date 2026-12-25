@@ -1669,6 +1669,11 @@ function qualityEvaluateRemoval(st, e, commit) {
         st.history.push(qualityHistoryPoint(score, score.Q - st.current.Q, st.phase));
     }
 
+    // Edge removed at each step, so a run can be rolled back.
+    if (st.removedOrder) {
+        st.removedOrder.push(e);
+    }
+
     st.current = score;
 
     return score;

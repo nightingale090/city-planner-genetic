@@ -183,10 +183,20 @@ Measured on a concave city with 4 attempts per setting (structural score of the 
   * The road budget is the stopping rule: stop once `cost ≤ 1 − Road budget cut`.
   * **Greedy finish:** late in a run every allowed removal can hurt Q, and a whole pass may remove nothing. From the first empty pass (or after 40 passes), each step removes the allowed road with the highest ΔQ, which is the least harmful one, until the budget is met or nothing may go.
 
+### Rolling back a drop at the end (*Roll back a drop at the end*, on by default)
+
+Late in a run the roads that still have to go to meet the budget can be ones the network needs, and Q falls off a cliff. Measured on Tambaram 512 at a 40% budget: over the greedy finish, structure went from about 0.65 to 0.35–0.45 and Q from about −0.05 to −0.2; in Mumbai at 60% every loop was cut, leaving a tree with no blocks (BB = 0).
+
+* Q already prices the road saved (λ × cost), so a fall in Q means those removals cost more structure than their length was worth.
+* At the end of each attempt, `findEndDrop()` (`js/roads-animated.js`) looks at the attempt's last `ROLLBACK_TAIL` (40%) of removals. If the best Q there is at least `ROLLBACK_MIN_DROP` (0.02) above where the attempt ended, the attempt is rolled back to that point: the untouched network is rebuilt and the kept removals are replayed (each removal's edge is recorded in `st.removedOrder`), so its scores are exactly the ones in its history.
+* A rolled-back attempt stops short of the budget on purpose. Default runs (25%) end within 0.007 of their best tail Q, so they are not touched.
+* The metrics page fades the undone removals, marks "rolled back" on the charts, and the attempts table says how many removals were undone.
+
 ### Several attempts, compared at the same budget
 
 * *Attempts* (default 6) independent runs. All start from the same network and use the same quality context (same OD sample, blocks and references), so their scores are comparable.
 * The champion is chosen by **meeting the budget first, then structural quality** (Q without the cost term). With the cost term included, an attempt that happened to overshoot the budget by one road would win just for being shorter.
+* A rolled-back attempt counts as finished. It kept more road, which structure alone would reward, so once either attempt in a comparison was rolled back the two are compared on **Q**, which prices that road.
 
 ### Repair (step F, `repairRequiredAccess()`)
 
@@ -227,6 +237,7 @@ The champion is checked: every facility, and every buildable block that had road
 | Prune cul-de-sacs | off | Stage 1b |
 | Links per facility | 1 | Facility spurs; a facility's last spur can never be removed |
 | Road budget cut | 25% | Total length removed (the stopping rule) |
+| Roll back a drop at the end | on | Undo a late fall in Q (see above) |
 | Quality weights NC / RS / BB | 30 / 40 / 30 | What "good" means; rescaled to sum to 100% |
 | Cost weight λ | 1.0 | How much shorter roads count; higher favours removing long roads |
 | Removal sharpness | 2.0 | k = this ÷ typical \|ΔQ\| (low = random, high = greedy) |

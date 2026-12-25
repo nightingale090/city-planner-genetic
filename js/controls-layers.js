@@ -46,6 +46,7 @@ buildingsToggle.addEventListener(
     () => {
 
         drawBuildings();
+        updateRoadStats();
 
         logStep(
             !buildingsToggle.checked
